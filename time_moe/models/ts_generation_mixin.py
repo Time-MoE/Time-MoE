@@ -9,6 +9,19 @@ from transformers.generation.utils import GenerateNonBeamOutput, GenerateEncoder
 from transformers.utils import ModelOutput
 
 
+def get_output_cache(outputs: ModelOutput):
+    """Return the KV cache of a model output.
+
+    transformers>=5 renamed the `past_key_values` output field to `cache`
+    (reading `past_key_values` still works there, but logs a deprecation warning).
+    """
+    fields = getattr(outputs, "__dataclass_fields__", {})
+    for name in ("cache", "past_key_values"):
+        if name in fields:
+            return getattr(outputs, name)
+    return None
+
+
 class TSGenerationMixin(GenerationMixin):
 
     def _sample(
@@ -53,6 +66,16 @@ class TSGenerationMixin(GenerationMixin):
 
         if "inputs_embeds" in model_kwargs:
             cur_len = model_kwargs["inputs_embeds"].shape[1]
+
+        # transformers>=5 passes the KV cache to the decoding method as `cache` (was `past_key_values`).
+        if "cache" in model_kwargs:
+            model_kwargs["past_key_values"] = model_kwargs.pop("cache")
+        # transformers>=5 precomputes static `position_ids` for the prompt; they are not valid after the first
+        # step (each step appends `horizon_length` points), so they are recomputed from the attention mask instead.
+        model_kwargs.pop("position_ids", None)
+        # transformers>=5 no longer builds a default attention mask; the position ids are derived from it.
+        if model_kwargs.get("attention_mask") is None:
+            model_kwargs["attention_mask"] = torch.ones(batch_size, cur_len, dtype=torch.long, device=input_ids.device)
         this_peer_finished = False
         unfinished_sequences = torch.ones(batch_size, dtype=torch.long, device=input_ids.device)
         model_kwargs["cache_position"] = torch.arange(cur_len, device=input_ids.device)
@@ -162,7 +185,8 @@ class TSGenerationMixin(GenerationMixin):
             is_encoder_decoder: bool = False,
             standardize_cache_format: bool = False,
     ) -> Dict[str, Any]:
-        model_kwargs["past_key_values"] = outputs.past_key_values
+        model_kwargs.pop("cache", None)
+        model_kwargs["past_key_values"] = get_output_cache(outputs)
         if getattr(outputs, "state", None) is not None:
             model_kwargs["state"] = outputs.state
 
@@ -171,13 +195,13 @@ class TSGenerationMixin(GenerationMixin):
             model_kwargs["token_type_ids"] = torch.cat([token_type_ids, token_type_ids[:, -1].unsqueeze(-1)], dim=-1)
 
         if not is_encoder_decoder:
-            if "attention_mask" in model_kwargs:
+            if model_kwargs.get("attention_mask") is not None:
                 attention_mask = model_kwargs["attention_mask"]
                 model_kwargs["attention_mask"] = torch.cat(
                     [attention_mask, attention_mask.new_ones((attention_mask.shape[0], horizon_length))], dim=-1
                 )
         else:
-            if "decoder_attention_mask" in model_kwargs:
+            if model_kwargs.get("decoder_attention_mask") is not None:
                 decoder_attention_mask = model_kwargs["decoder_attention_mask"]
                 model_kwargs["decoder_attention_mask"] = torch.cat(
                     [decoder_attention_mask, decoder_attention_mask.new_ones((decoder_attention_mask.shape[0], horizon_length))],

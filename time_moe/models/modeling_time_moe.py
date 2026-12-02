@@ -7,12 +7,14 @@ from torch import nn
 import torch.nn.functional as F
 from transformers import PreTrainedModel, Cache, DynamicCache, StaticCache
 from transformers.activations import ACT2FN
-from transformers.modeling_attn_mask_utils import _prepare_4d_causal_attention_mask
 from transformers.modeling_outputs import MoeModelOutputWithPast, MoeCausalLMOutputWithPast
 from transformers.utils import logging, is_flash_attn_2_available, is_flash_attn_greater_or_equal_2_10
 
 from .configuration_time_moe import TimeMoeConfig
-from .ts_generation_mixin import TSGenerationMixin
+from .ts_generation_mixin import TSGenerationMixin, get_output_cache
+
+# transformers>=5 renamed the `past_key_values` field of model outputs to `cache`.
+_CACHE_FIELD = "cache" if "cache" in MoeModelOutputWithPast.__dataclass_fields__ else "past_key_values"
 
 logger = logging.get_logger(__name__)
 
@@ -24,6 +26,44 @@ try:
     from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input  # noqa
 except:
     pass
+
+
+def _prepare_4d_causal_attention_mask(
+        attention_mask: Optional[torch.Tensor],
+        input_shape: Tuple[int, int],
+        inputs_embeds: torch.Tensor,
+        past_key_values_length: int,
+):
+    """Build an additive 4D causal mask of shape `(batch, 1, q_len, past_key_values_length + q_len)`.
+
+    Local equivalent of `transformers.modeling_attn_mask_utils._prepare_4d_causal_attention_mask` (deprecated in
+    transformers 5.x and scheduled for removal), restricted to what this model needs (no sliding window).
+    """
+    batch_size, query_length = input_shape
+    key_value_length = query_length + past_key_values_length
+    dtype, device = inputs_embeds.dtype, inputs_embeds.device
+    min_value = torch.finfo(dtype).min
+
+    if attention_mask is not None and attention_mask.dim() == 4:
+        expected_shape = (batch_size, 1, query_length, key_value_length)
+        if tuple(attention_mask.shape) != expected_shape:
+            raise ValueError(
+                f"Incorrect 4D attention_mask shape: {tuple(attention_mask.shape)}; expected: {expected_shape}."
+            )
+        inverted_mask = 1.0 - attention_mask.to(dtype)
+        return inverted_mask.masked_fill(inverted_mask.to(torch.bool), min_value)
+
+    # Causal part: position i may attend to every cached position and to new positions <= i.
+    causal_mask = torch.full((query_length, key_value_length), min_value, dtype=dtype, device=device)
+    causal_mask = torch.triu(causal_mask, diagonal=past_key_values_length + 1)
+    causal_mask = causal_mask[None, None, :, :].expand(batch_size, 1, query_length, key_value_length)
+
+    if attention_mask is None:
+        return causal_mask
+
+    # Padding part: 2D mask of shape (batch, key_value_length) with 0 for padded positions.
+    padding_mask = attention_mask[:, None, None, :].expand(batch_size, 1, query_length, key_value_length) == 0
+    return causal_mask.masked_fill(padding_mask.to(device), min_value)
 
 
 def _get_unpad_data(attention_mask):
@@ -196,13 +236,34 @@ class TimeMoeRotaryEmbedding(torch.nn.Module):
         self.dim = dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
-        inv_freq = 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.int64).float().to(device) / self.dim))
+        inv_freq = self._compute_inv_freq(device)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
         # Build here to make `torch.jit.trace` work.
         self._set_cos_sin_cache(
             seq_len=max_position_embeddings, device=self.inv_freq.device, dtype=torch.get_default_dtype()
         )
+
+    def _compute_inv_freq(self, device=None):
+        return 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.int64).float().to(device) / self.dim))
+
+    @torch.no_grad()
+    def reset_buffers(self):
+        """Recompute the (non-persistent) RoPE buffers in place, keeping their device and dtype.
+
+        transformers>=5 creates the model on the meta device in `from_pretrained` and only materializes
+        non-persistent buffers as uninitialized memory; they are then expected to be filled by `_init_weights`.
+        """
+        if self.inv_freq.device.type == "meta":
+            return
+        device = self.inv_freq.device
+        inv_freq = self._compute_inv_freq(device)
+        t = torch.arange(self.cos_cached.shape[0], device=device, dtype=torch.int64).float()
+        emb = torch.cat((torch.outer(t, inv_freq),) * 2, dim=-1)
+        self.inv_freq.copy_(inv_freq)
+        self.cos_cached.copy_(emb.cos())
+        self.sin_cached.copy_(emb.sin())
+        self.max_seq_len_cached = self.cos_cached.shape[0]
 
     def _set_cos_sin_cache(self, seq_len, device, dtype):
         self.max_seq_len_cached = seq_len
@@ -739,7 +800,8 @@ class TimeMoePreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = ["TimeMoeDecoderLayer"]
     _skip_keys_device_placement = "past_key_values"
-    _supports_flash_attn_2 = True
+    _supports_flash_attn_2 = True  # transformers < 5
+    _supports_flash_attn = True  # transformers >= 5
     _supports_sdpa = False
     _supports_cache_class = True
 
@@ -753,6 +815,8 @@ class TimeMoePreTrainedModel(PreTrainedModel):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
+        elif isinstance(module, TimeMoeRotaryEmbedding):
+            module.reset_buffers()
 
 
 class TimeMoeModel(TimeMoePreTrainedModel):
@@ -795,7 +859,7 @@ class TimeMoeModel(TimeMoePreTrainedModel):
         )
         use_cache = use_cache if use_cache is not None else self.config.use_cache
 
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         # retrieve input_ids and inputs_embeds
         if input_ids is not None and inputs_embeds is not None:
@@ -818,10 +882,18 @@ class TimeMoeModel(TimeMoePreTrainedModel):
 
         past_key_values_length = 0
 
+        use_legacy_cache = False
         if use_cache:
-            use_legacy_cache = not isinstance(past_key_values, Cache)
-            if use_legacy_cache:
-                past_key_values = DynamicCache.from_legacy_cache(past_key_values)
+            if past_key_values is None:
+                past_key_values = DynamicCache()
+            elif not isinstance(past_key_values, Cache):
+                # Legacy tuple-of-tuples format: ((key, value), ...) per layer.
+                # `DynamicCache.from_legacy_cache` was removed in transformers 5.x, so convert by hand.
+                use_legacy_cache = True
+                legacy_cache = past_key_values
+                past_key_values = DynamicCache()
+                for layer_idx, (key_states, value_states) in enumerate(legacy_cache):
+                    past_key_values.update(key_states, value_states, layer_idx)
             past_key_values_length = past_key_values.get_seq_length()
 
         if position_ids is None:
@@ -843,7 +915,6 @@ class TimeMoeModel(TimeMoePreTrainedModel):
             (batch_size, seq_length),
             inputs_embeds,
             past_key_values_length,
-            sliding_window=None,
         )
 
         hidden_states = inputs_embeds
@@ -896,7 +967,13 @@ class TimeMoeModel(TimeMoePreTrainedModel):
 
         next_cache = None
         if use_cache:
-            next_cache = next_decoder_cache.to_legacy_cache() if use_legacy_cache else next_decoder_cache
+            if use_legacy_cache:
+                # `Cache.to_legacy_cache` was removed in transformers 5.x.
+                next_cache = tuple(
+                    (layer.keys, layer.values) for layer in next_decoder_cache.layers
+                ) if hasattr(next_decoder_cache, "layers") else next_decoder_cache.to_legacy_cache()
+            else:
+                next_cache = next_decoder_cache
 
         if not return_dict:
             return tuple(
@@ -906,7 +983,7 @@ class TimeMoeModel(TimeMoePreTrainedModel):
             )
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=next_cache,
+            **{_CACHE_FIELD: next_cache},
             hidden_states=all_hidden_states,
             attentions=all_self_attns,
             router_logits=all_router_logits
@@ -960,7 +1037,9 @@ class TimeMoeForPrediction(TimeMoePreTrainedModel, TSGenerationMixin):
             self.horizon_length_map[horizon_length] = i
         self.lm_heads = nn.ModuleList(lm_head_list)
 
-        self.loss_function = torch.nn.HuberLoss(reduction='none', delta=2.0)
+        # NOTE: must not be named `loss_function`: `PreTrainedModel.loss_function` is a property (transformers>=4.46)
+        # that shadows a submodule of the same name and returns the causal-LM cross-entropy loss instead.
+        self.huber_loss = torch.nn.HuberLoss(reduction='none', delta=2.0)
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -991,7 +1070,7 @@ class TimeMoeForPrediction(TimeMoePreTrainedModel, TSGenerationMixin):
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
-        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        return_dict = return_dict if return_dict is not None else self.config.return_dict
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
@@ -1056,7 +1135,7 @@ class TimeMoeForPrediction(TimeMoePreTrainedModel, TSGenerationMixin):
             loss=loss,
             aux_loss=aux_loss,
             logits=predictions,
-            past_key_values=outputs.past_key_values,
+            **{_CACHE_FIELD: get_output_cache(outputs)},
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
@@ -1095,7 +1174,7 @@ class TimeMoeForPrediction(TimeMoePreTrainedModel, TSGenerationMixin):
             shift_labels = labels
 
         # Calculate loss with mask
-        losses = self.loss_function(shift_predictions, shift_labels)
+        losses = self.huber_loss(shift_predictions, shift_labels)
 
         if loss_masks is not None:
             losses = losses * loss_masks
