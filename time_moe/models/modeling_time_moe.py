@@ -253,12 +253,14 @@ class TimeMoeRotaryEmbedding(torch.nn.Module):
 
         transformers>=5 creates the model on the meta device in `from_pretrained` and only materializes
         non-persistent buffers as uninitialized memory; they are then expected to be filled by `_init_weights`.
+
+        The values are computed on the CPU, exactly as `__init__` does, and then copied to the buffers' device:
+        GPU `cos`/`sin` differ in the last bits, which the bf16 cast in the flash-attention path amplifies.
         """
         if self.inv_freq.device.type == "meta":
             return
-        device = self.inv_freq.device
-        inv_freq = self._compute_inv_freq(device)
-        t = torch.arange(self.cos_cached.shape[0], device=device, dtype=torch.int64).float()
+        inv_freq = self._compute_inv_freq(torch.device("cpu"))
+        t = torch.arange(self.cos_cached.shape[0], dtype=torch.int64).type_as(inv_freq)
         emb = torch.cat((torch.outer(t, inv_freq),) * 2, dim=-1)
         self.inv_freq.copy_(inv_freq)
         self.cos_cached.copy_(emb.cos())
