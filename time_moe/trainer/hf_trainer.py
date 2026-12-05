@@ -17,7 +17,6 @@ class TimeMoeTrainer(transformers.Trainer):
 
     def __init__(self, label_column: str = 'labels', loss_mask_column: str = 'loss_mask', *positional_args, **kwargs):
         super().__init__(*positional_args, **kwargs)
-        self.tokenizer = kwargs.get("tokenizer", None)
         self.label_column = label_column
         self.loss_mask_column = loss_mask_column
 

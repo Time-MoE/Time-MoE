@@ -58,14 +58,14 @@ class TimeMoE:
                 model_path,
                 device_map=device,
                 # attn_implementation='flash_attention_2',
-                torch_dtype='auto',
+                dtype='auto',
             )
         except:
             model = AutoModelForCausalLM.from_pretrained(
                 model_path,
                 device_map=device,
                 # attn_implementation='flash_attention_2',
-                torch_dtype='auto',
+                dtype='auto',
                 trust_remote_code=True,
             )
 

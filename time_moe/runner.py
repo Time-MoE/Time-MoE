@@ -1,4 +1,5 @@
 import os
+import inspect
 import math
 import random
 from functools import reduce
@@ -114,12 +115,31 @@ class TimeMoeRunner:
         log_in_local_rank_0(f'Set precision to {precision}')
         log_in_local_rank_0(f'Set normalization to {train_config["normalization_method"]}')
 
+        # transformers>=5 removed `TrainingArguments.logging_dir`; TensorBoard reads this env var instead.
+        logging_dir = os.path.join(self.output_path, 'tb_logs')
+        training_args_params = inspect.signature(TimeMoETrainingArguments).parameters
+        version_kwargs = {}
+        if 'logging_dir' in training_args_params:
+            version_kwargs['logging_dir'] = logging_dir
+        else:
+            os.environ.setdefault('TENSORBOARD_LOGGING_DIR', logging_dir)
+
+        # transformers>=5 removed `warmup_ratio`; `warmup_steps` accepts a float in [0, 1) as a ratio instead.
+        # As before, a positive `warmup_steps` takes precedence over `warmup_ratio`.
+        warmup_ratio = float(train_config.get("warmup_ratio") or 0.0)
+        warmup_steps = int(train_config.get("warmup_steps", 0))
+        if 'warmup_ratio' in training_args_params:
+            version_kwargs['warmup_ratio'] = warmup_ratio
+            version_kwargs['warmup_steps'] = warmup_steps
+        else:
+            version_kwargs['warmup_steps'] = warmup_steps if warmup_steps > 0 else warmup_ratio
+
         training_args = TimeMoETrainingArguments(
             output_dir=self.output_path,
             num_train_epochs=num_train_epochs,
             # use_cpu=True,
             max_steps=train_steps,
-            evaluation_strategy=train_config.get("evaluation_strategy", 'no'),
+            eval_strategy=train_config.get("evaluation_strategy", 'no'),
             eval_steps=_safe_float(train_config.get("eval_steps", None)),
             save_strategy=train_config.get("save_strategy", "no"),
             save_steps=_safe_float(train_config.get("save_steps", None)),
@@ -129,8 +149,6 @@ class TimeMoeRunner:
             adam_beta2=float(train_config.get("adam_beta2", 0.95)),
             adam_epsilon=float(train_config.get("adam_epsilon", 1e-8)),
             lr_scheduler_type=train_config.get("lr_scheduler_type", 'constant'),
-            warmup_ratio=float(train_config.get("warmup_ratio") or 0.0),
-            warmup_steps=int(train_config.get("warmup_steps", 0)),
             weight_decay=float(train_config.get("weight_decay", 0.1)),
             per_device_train_batch_size=int(micro_batch_size),
             per_device_eval_batch_size=int(micro_batch_size * 2),
@@ -150,8 +168,7 @@ class TimeMoeRunner:
             torch_compile=train_config.get('torch_compile', False),
             dataloader_num_workers=train_config.get('dataloader_num_workers') or 2,
             ddp_find_unused_parameters=False,
-
-            logging_dir=os.path.join(self.output_path, 'tb_logs'),
+            **version_kwargs,
             save_only_model=train_config.get('save_only_model', True),
             save_total_limit=train_config.get('save_total_limit'),
         )
@@ -161,7 +178,7 @@ class TimeMoeRunner:
             model = self.load_model(
                 model_path=model_path,
                 from_scatch=from_scratch,
-                torch_dtype=torch_dtype,
+                dtype=torch_dtype,
                 attn_implementation=train_config.get('attn_implementation', 'eager'),
             )
             log_in_local_rank_0(f'Load model parameters from: {model_path}')
